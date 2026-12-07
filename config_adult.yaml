@@ -54,6 +54,7 @@ preprocessing:
   numeric_imputer: "median"       # median | mean | knn | iterative | random_forest (scaled first, then imputed)
   imputer_settings: {n_neighbors: 5, max_iter: 10, n_estimators: 50}
   log_features: []
+  clip_quantiles: null
   engineered_features: []
   random_state: 42
 
@@ -115,6 +116,12 @@ tuning:
       model__reg_lambda: {type: float, low: 0.01, high: 10.0, log: true}
       model__reg_alpha: {type: float, low: 0.001, high: 10.0, log: true}
       model__gamma: {type: float, low: 0.0, high: 5.0}
+
+anomaly:
+  method: "none"                  # week 11: none | isolation_forest | lof
+  n_neighbors: 20
+  random_state: 42
+  drop_training_share: 0.0
 
 feature_selection:
   enabled: true

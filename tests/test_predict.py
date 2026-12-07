@@ -38,6 +38,21 @@ def test_rows_out_equal_rows_in(tmp_path=None):
     assert out["probability"].between(0, 1).all() and out["prediction"].isin([0, 1]).all()
 
 
+def test_rows_out_with_anomaly_and_clipping():
+    """Week 11: the saved pipeline carries the fitted detector (and the clipper), so new people still get one row each."""
+    config = load_config("config.yaml")
+    config["model"] = {"type": "logistic_regression", "params": {"max_iter": 2000}}
+    config["preprocessing"]["clip_quantiles"] = [0.01, 0.99]
+    X_dev, y_dev, _ = load_development_set(config)
+    for method in ["isolation_forest", "lof"]:
+        anomaly = {**config["anomaly"], "method": method, "drop_training_share": 0.05}
+        pipeline = build_pipeline(config["preprocessing"], config["model"], config["feature_selection"],
+                                  anomaly_config=anomaly).fit(X_dev, y_dev)
+        new = pd.read_csv("data/compas_new_people.csv")
+        out = predict(new, pipeline, config, columns=list(X_dev.columns))
+        assert len(out) == len(new) == 20 and out["probability"].notna().all()
+
+
 def test_saved_model_gives_the_same_predictions():
     pipeline, config, meta = fitted()
     path = os.path.join("results", "_test_model.joblib")

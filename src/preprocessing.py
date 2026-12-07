@@ -14,11 +14,13 @@ None of these functions require the target column, so the same code runs on unla
 """
 import numpy as np
 import pandas as pd
+from sklearn.base import BaseEstimator, TransformerMixin
 from sklearn.compose import ColumnTransformer
-from sklearn.ensemble import RandomForestRegressor
+from sklearn.ensemble import IsolationForest, RandomForestRegressor
 from sklearn.experimental import enable_iterative_imputer  # noqa: F401  (makes IterativeImputer importable)
 from sklearn.impute import IterativeImputer, KNNImputer, SimpleImputer
 from sklearn.model_selection import StratifiedKFold, train_test_split
+from sklearn.neighbors import LocalOutlierFactor
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import (
     FunctionTransformer,
@@ -225,12 +227,20 @@ def split_features_target(df: pd.DataFrame, target: str, sensitive_attr: str, dr
     return X, y, extras
 
 
-def split_dev_test(X, y, extras, test_size: float, random_state: int):
+def split_dev_test(X, y, extras, test_size: float, random_state: int, date_column: str = None, gap_days: int = 0):
     """
     Sets the final test set aside (week 4 -- replaces week 2/3's `split_train_test`). Stratified, with X, y and extras kept row-aligned.
       - development set: everything we may learn from and compare models on. Holdout / cross-validation (src/evaluate.py) split it again into train and validation rows.
       - locked test set: never used to fit, tune, compare or choose anything. Its size and seed live in config.yaml -> test_set and are not changed after week 4.
     """
+    if date_column:
+        # week 12: with dates, the locked test set is the FUTURE -- the last test_size share of the dates -- and the
+        # development rows stop gap_days before it, so no development label looks into the test period.
+        dates = pd.to_datetime(X[date_column])
+        cutoff = dates.quantile(1 - test_size)
+        dev = (dates < cutoff - pd.Timedelta(days=gap_days)).to_numpy()
+        test = (dates >= cutoff).to_numpy()
+        return X[dev], X[test], y[dev], y[test], extras[dev], extras[test]
     return train_test_split(X, y, extras, test_size=test_size, random_state=random_state, stratify=y)
 
 
@@ -274,6 +284,75 @@ def log1p_columns(X: pd.DataFrame, columns: list) -> pd.DataFrame:
     return out
 
 
+class QuantileClipper(TransformerMixin, BaseEstimator):
+    """
+    Week 11 (challenge): caps every column to the [lower, upper] quantiles learned on the TRAINING rows (default the
+    1st and 99th percentile), so an extreme value is pulled back to a limit instead of being removed. Learned, so it
+    lives inside the Pipeline. Gaps stay gaps (the imputer fills them afterwards).
+    """
+
+    def __init__(self, lower: float = 0.01, upper: float = 0.99):
+        self.lower = lower
+        self.upper = upper
+
+    def fit(self, X, y=None):
+        values = np.asarray(X, dtype=float)
+        self.low_ = np.nanquantile(values, self.lower, axis=0)
+        self.high_ = np.nanquantile(values, self.upper, axis=0)
+        self.n_features_in_ = values.shape[1]
+        return self
+
+    def transform(self, X):
+        return np.clip(np.asarray(X, dtype=float), self.low_, self.high_)
+
+    def get_feature_names_out(self, input_features=None):
+        if input_features is None:
+            input_features = [f"x{i}" for i in range(self.n_features_in_)]
+        return np.asarray(input_features, dtype=object)
+
+
+class AnomalyScore(TransformerMixin, BaseEstimator):
+    """
+    Week 11: appends one column, `anomaly_score`, to the preprocessed features: how unusual each row is
+    compared with the training rows (higher = more unusual). `method` is "isolation_forest"
+    (the score is the theory's s(x), about 0.5 for ordinary rows and close to 1 for anomalies)
+    or "lof" (the Local Outlier Factor, about 1 for ordinary rows; `n_neighbors` should be
+    larger than the largest group of identical rows). The detector is fitted on the training
+    rows only and then scores any rows, so it runs unchanged in CV and on data to predict.
+    """
+
+    def __init__(self, method: str = "isolation_forest", n_neighbors: int = 20, random_state=None):
+        self.method = method
+        self.n_neighbors = n_neighbors
+        self.random_state = random_state
+
+    def fit(self, X, y=None):
+        if self.method == "isolation_forest":
+            self.detector_ = IsolationForest(random_state=self.random_state)
+        elif self.method == "lof":
+            self.detector_ = LocalOutlierFactor(n_neighbors=self.n_neighbors, novelty=True)
+        else:
+            raise ValueError(f"Unknown anomaly method: {self.method}. Options: isolation_forest, lof")
+        self.detector_.fit(X)
+        self.n_features_in_ = np.asarray(X).shape[1]
+        return self
+
+    def fit_transform(self, X, y=None):
+        """Fits on X and scores it. LOF scores its own training rows without counting each row as its own neighbour."""
+        self.fit(X)
+        if self.method == "lof":
+            return np.column_stack([X, -self.detector_.negative_outlier_factor_])
+        return self.transform(X)
+
+    def transform(self, X):
+        return np.column_stack([X, -self.detector_.score_samples(X)])
+
+    def get_feature_names_out(self, input_features=None):
+        if input_features is None:
+            input_features = [f"x{i}" for i in range(self.n_features_in_)]
+        return np.append(np.asarray(input_features, dtype=object), "anomaly_score")
+
+
 def build_numeric_pipeline(prep_config: dict) -> Pipeline:
     """
     Numeric block: [optional log1p] -> scale -> impute (week 10: always scale first).
@@ -293,6 +372,9 @@ def build_numeric_pipeline(prep_config: dict) -> Pipeline:
         steps.append(("log1p", FunctionTransformer(log1p_columns, kw_args={"columns": log_features},
                                                    feature_names_out="one-to-one")))
     imputer = _NUMERIC_IMPUTERS[strategy](prep_config.get("imputer_settings") or {}, prep_config.get("random_state"))
+    clip = prep_config.get("clip_quantiles")         # week 11: e.g. [0.01, 0.99]; null = no capping
+    if clip:
+        steps.append(("clip", QuantileClipper(lower=clip[0], upper=clip[1])))
     steps += [("scale", scaler), ("impute", imputer)]
     return Pipeline(steps)
 

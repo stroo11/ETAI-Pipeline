@@ -17,6 +17,8 @@ Run it with `python main.py`. Everything tunable lives in `config.yaml`.
 | 8 | XGBoost; feature selection as a Pipeline step, on by default (`vote`, `kbest`, `from_model`); cached preprocessing and selection | nested CV, ROC-AUC, same folds | Tuned XGBoost + `vote` selection, **0.726 ± 0.013** ROC-AUC (nested CV) on 2 features, tied with the larger boosters (0.728) |
 | 9 | Option A, beyond COMPAS: the same pipeline on the Adult income data (`config_adult.yaml`); cleaning, fairness and the run made general; predictions for new data (`src/predict.py`) | nested CV, ROC-AUC, on Adult's own development set | Adult: tuned XGBoost + `vote` selection, **0.910 ± 0.014** ROC-AUC, 0.857 accuracy, 0.668 F1 (all three targets met). COMPAS unchanged |
 | 10 | The numeric imputer as a setting (median, mean, KNN, MICE, missForest; numeric columns scaled first); the final pipeline saved to `models/`; `predict.py` predicts a CSV from the terminal | nested CV, ROC-AUC, same folds | Unchanged: tuned XGBoost + `vote`, **0.726 ± 0.013** (COMPAS), **0.910 ± 0.014** (Adult). The imputer makes no detectable difference, so `median` stays |
+| 11 | Outliers: an `AnomalyScore` step (Isolation Forest / LOF) after `prep`; `QuantileClipper`; dropping anomalous rows from training only (`DropAnomalies`) | same folds, corrected test; nested CV for the tuned *k* | Unchanged: no anomaly variant helps (best: LOF with tuned *k*, 0.726 ± 0.013 vs 0.726 ± 0.013), so `anomaly.method: none` |
+| 12 | Data with dates: time-ordered folds on a date column with a gap (`DateSplit`), a locked test set that is the future, inner tuning folds in time too; a third dataset, Beijing PM2.5 (`config_beijing.yaml`) | time-ordered 5-fold CV, 7-day gap | Beijing: tuned logistic regression, **0.629 ± 0.114** ROC-AUC. COMPAS and Adult unchanged |
 
 ## Week 2 -- Baseline
 
@@ -110,6 +112,34 @@ On fairness, the rate of people wrongly predicted to reoffend went down for ever
 - **`predict.py`** (next to `main.py`) loads that file and predicts a CSV from the terminal, with no training. The functions it uses live in `src/predict.py` (`prepare_features()`, `predict()`), and `main.py` uses the same ones for Adult's predictions file, so there is one prediction path.
 - **A safer `predict.py` (B4):** it stops with a clear message when the input lacks a column the model needs, warns when a library version differs from the one the model was saved with, and refuses to write a file with fewer rows than it read. `tests/test_predict.py` checks that rows out = rows in (duplicates and gaps included), that a saved and reloaded model predicts the same, and that a missing column gives the clear error (`python tests/test_predict.py`).
 - `models/` and `predictions.csv` are git-ignored. `joblib` is in `requirements.txt`, and `data/compas_new_people.csv` (20 new people) is in `data/`. `wk10/run_imputers.py` reruns every comparison below.
+
+## Week 11 -- Outliers and the anomaly score
+
+**What was done:**
+
+- **`AnomalyScore`** (`src/preprocessing.py`, the course's version) appends one column, `anomaly_score`: how unusual each person is compared with the training rows. It uses Isolation Forest (the theory's s(x)) or LOF (`novelty=True`, so new people can be scored, with `n_neighbors` 20, above COMPAS's largest group of 14 identical people). It is a step **inside the Pipeline**, right after `prep` and before feature selection, so it is fitted on each fold's training rows. The saved model carries the fitted detector, so `predict.py` needed no change, and it still returns 20 rows for the 20 new people (a new test covers it).
+- **The `anomaly` section of the config** (`method: none | isolation_forest | lof`, `n_neighbors`, a search space for `anomaly__n_neighbors`). `main.py` passes it to `build_pipeline()`, the scoreboard and the report record the method, and the "features kept" line goes through the step's `get_feature_names_out`, so `anomaly_score` shows up when it is kept.
+- **Challenge: drop anomalies from training only.** I did it without a new package: `DropAnomalies` (`src/model.py`) wraps the model and, at **fit** time only, leaves out the `drop_training_share` most anomalous training rows (by an Isolation Forest fitted on those same rows). Prediction passes every row through, so validation rows and new people are never dropped.
+- **Challenge: cap instead of score.** `QuantileClipper` learns the 1st and 99th percentile of each numeric column on the training rows and clips to them (`preprocessing.clip_quantiles`). I also tried `log1p` on the counts (the existing `log_features`).
+- **Challenge: tune *k*.** `anomaly__n_neighbors` (20–100) joins the search space when the method is LOF.
+- The COMPAS and Adult reports (tuning off) are **identical** to the ones from before. `wk11/run_outliers.py` reruns every comparison below.
+
+
+**My guess, written before running anything (week 11, required step 4).** I expect the anomaly score **not** to improve the model in any way the corrected test can detect: a change in ROC-AUC within about ±0.003 and p > 0.1. The most unusual people under Isolation Forest should be those with many juvenile records *and* many priors. Priors are the strongest predictor of reoffending, so I expect the top 5% by Isolation Forest score to reoffend clearly **more** often than everyone else, perhaps 60% or more against about 45%. But the model already sees `priors_count` and the juvenile counts directly, so the score mostly repeats what it knows, and the vote selection (which keeps only `age` and `priors_count`) will probably drop it. For LOF I expect the top 5% to reoffend at roughly the base rate, because LOF flags people who sit next to tight groups of near-identical people, which has no reason to relate to the outcome. So the reoffenders are not "the outliers": at most, the Isolation Forest outliers are a high-priors group the model already recognises.
+
+## Week 12 -- Data with dates
+
+COMPAS and Adult have no dates, so I made the pipeline handle data that does, and tested it on the course's example: **Beijing PM2.5** (UCI, hourly readings 2010–2014). One row per day, and the task is: *will any of the next 7 days be unhealthy (daily mean PM2.5 > 150)?* That is the same shape as a "will the customer come back in the next 90 days?" project, and the rule for every split, fill, feature and label is the same: **at the moment of the prediction, could I have known this?**
+
+**What was done:**
+
+- **Time-ordered folds** (`cv.method: time`): `DateSplit` (`src/evaluate.py`, the course's `date_splits` as a scikit-learn splitter) cuts the dates into consecutive blocks. Each fold trains only on rows dated **before** its validation block, minus a **gap** of `gap_days` (7 = the label's horizon), so no training label looks into the validation period. It works on dates, not row positions, so it would also handle irregular rows, such as several purchases a day.
+- **The tuning folds are time-ordered too** (`build_inner_cv()`), with the same gap. Otherwise Optuna would choose hyperparameters on shuffled days.
+- **The locked test set is the future** (`test_set.method: time`): the last 20% of the dates, with the development days stopping 7 days before it.
+- **Reports with time folds:** the first block only ever trains, so it never gets an out-of-fold prediction. The out-of-fold probabilities now start as missing, and the classification report uses only the rows that have one (the report says how many: 1,206 of 1,448 here). With COMPAS's stratified folds every row has one, so nothing changes there.
+- **A dataset without people:** `data.sensitive_attr` may be `null`, which skips the fairness audit.
+- **`wk12/make_beijing_daily.py`** builds `data/beijing_daily.csv` from the hourly file, following the course notebook. The gaps (days with fewer than 18 readings) are left to the pipeline's imputer. The only window feature, `pm25_past7`, is the mean of the 7 days *before* each day (`shift(1)` first). The last 7 days are dropped, because their label isn't complete. `date` stays in the data so the folds can use it, but it is not listed as a feature, so it never reaches the model.
+- `config_beijing.yaml` runs it: `python main.py config_beijing.yaml`. The COMPAS and Adult reports (tuning off) are **identical** to the ones from before. `wk12/run_time.py` measures every leak below through the same pipeline.
 
 ## Model evaluation
 
@@ -303,6 +333,81 @@ python predict.py data/adult_new.csv out.csv --config config_adult.yaml   # same
 ```
 
 The output CSV has **one row per input row**, in the same order: the `id`, the `probability` of the positive class, and the 0/1 `prediction` at 0.5. For `compas_new_people.csv` that is 20 rows in and 20 out (6 predicted to reoffend). The `"?"` in `priors_count` (row 3) and the missing age (row 7) are filled by the saved imputer. The never-seen charge degree `"X"` (row 11) is accepted by the encoder. The same person twice (rows 14–15) gets the same prediction, and both rows are kept. No training happens: the saved pipeline holds every learned value (medians, encodings, selected features, trees). For Adult, `predict.py` reproduces `predictions/adult_new_predictions.csv` exactly. A `.joblib` file can run code when loaded, so only load models you trust, and load them with the library versions they were saved with (`predict.py` warns when these differ).
+
+### Week 11 -- Outliers
+
+**Is an extreme value an error?** No. The 6 people with 30 or more priors are adults aged 39 to 61, with decades of record: extreme, not wrong. The domain rules (`priors_count ≤ 60`) already turn the impossible values into gaps. So the question is how unusual each person is, and whether that is useful.
+
+**Who are the unusual people, and do they reoffend?** Descriptive only: detectors fitted on the preprocessed development rows. The base rate is 45%.
+
+| Group | People | Reoffend | Mean priors | Mean age | Any juvenile record |
+|---|---|---|---|---|---|
+| Top 5%, Isolation Forest | 289 | **59%** (rest 44%) | 8.8 (rest 3.2) | 34 | 64% (rest 11%) |
+| Top 1%, Isolation Forest | 58 | **84%** | 11.5 | 28 | 98% |
+| Top 5%, LOF | 295 | **61%** (rest 44%) | 3.3 (rest 3.4) | 27 (rest 35) | 66% (rest 10%) |
+| Top 1%, LOF | 58 | 48% | 1.7 | 28 | 53% |
+
+The two detectors share only 56 of their roughly 290 top-5% people (rank correlation 0.44): Isolation Forest finds **many priors plus juvenile records**, while LOF finds **young people with juvenile records** whose priors are ordinary.
+
+**Same folds, tuning off, against no anomaly step (corrected paired test):**
+
+| Model | Variant | ROC-AUC | vs none |
+|---|---|---|---|
+| XGBoost + `vote` | none | 0.721 ± 0.013 | — |
+| XGBoost + `vote` | Isolation Forest score | 0.716 ± 0.012 | −0.005 (1/5, p = 0.16) |
+| XGBoost + `vote` | LOF score (k = 20) | 0.721 ± 0.016 | +0.000 (2/5, p = 0.97) |
+| XGBoost + `vote` | drop the 5% most anomalous training rows | 0.718 ± 0.016 | −0.003 (2/5, p = 0.42) |
+| XGBoost + `vote` | `QuantileClipper` (1st–99th pct) | 0.718 ± 0.014 | −0.003 (0/5, p = 0.17) |
+| XGBoost + `vote` | `log1p` on the four counts | 0.721 ± 0.013 | +0.000 (0/5, p = 1.00) |
+| Logistic regression | none | 0.717 ± 0.014 | — |
+| Logistic regression | Isolation Forest score | 0.718 ± 0.014 | +0.001 (5/5, p = 0.23) |
+| Logistic regression | LOF score (k = 20) | 0.717 ± 0.015 | +0.000 (3/5, p = 0.88) |
+| Logistic regression | drop the 5% most anomalous training rows | 0.718 ± 0.014 | +0.001 (4/5, p = 0.43) |
+| Logistic regression | `QuantileClipper` (1st–99th pct) | 0.718 ± 0.014 | +0.001 (4/5, p = 0.10) |
+| Logistic regression | `log1p` on the four counts | 0.722 ± 0.012 | +0.005 (5/5, p = 0.13) |
+
+**Tuned (nested CV):** with LOF and `anomaly__n_neighbors` (20–100) tuned together with the model, nested CV gives 0.726 ± 0.013, against 0.726 ± 0.013 without an anomaly step (+0.000 (4/5, p = 0.92)). The outer folds chose *k* = 88, 71, 43, 20, 91, all over the range: the tuner is picking between equally useless settings.
+
+**Was my guess right?** Mostly, with one real miss. **Right:** nothing helps by a detectable amount. Every p-value is above 0.1, and the best variant, LOF with a tuned *k*, adds +0.000. **Right:** the Isolation Forest outliers reoffend far more often (59% in the top 5%, 84% in the top 1%, against about 44%), because they are the many-priors, juvenile-record people the model already recognises from the raw columns. **Wrong:** I expected LOF's outliers to reoffend at the base rate, but its top 5% reoffend 61%. They are young people with juvenile records (mean age 27 against 35), and youth plus a juvenile record is itself a risk factor. Only LOF's top 1% (people next to tight groups of identical rows) sits near the base rate (48%). **Why the score doesn't help:** "unusual" here is a summary of age, priors and juvenile counts, which the model already has. On the configured model the Isolation Forest score even costs a little (−0.005, p = 0.16): selection drops the column in the end, but the extra column changes the voters' choices inside some folds. Dropping or capping the extremes doesn't help either, because these people are real and the model should learn from them. The one consistent sign is `log1p` on the counts for logistic regression (+0.005 in 5 of 5 folds, p = 0.13), which reshapes skewed counts for a linear model, but it is not significant. **`anomaly.method` stays `none`.**
+
+### Week 12 -- What each leak is worth (Beijing PM2.5)
+
+Every number comes from our own pipeline (`python main.py config_beijing.yaml`, tuning off, the same development days). "Fake gain" is the leaky score minus the honest one: a number you would never see in production.
+
+| Model | Evaluation | ROC-AUC | Fake gain |
+|---|---|---|---|
+| Logistic regression | **Honest:** time-ordered, 7-day gap, gaps left to the imputer, past-only window | 0.626 ± 0.119 | — |
+| Logistic regression | Shuffled stratified folds | 0.692 ± 0.036 | +0.066 |
+| Logistic regression | Time-ordered, no gap | 0.624 ± 0.118 | −0.002 |
+| Logistic regression | `interpolate()` fills (uses the next reading) | 0.633 ± 0.117 | +0.007 |
+| Logistic regression | Centred 7-day window (3 future days) | 0.755 ± 0.044 | +0.128 |
+| XGBoost | **Honest:** time-ordered, 7-day gap, gaps left to the imputer, past-only window | 0.582 ± 0.053 | — |
+| XGBoost | Shuffled stratified folds | 0.721 ± 0.036 | +0.139 |
+| XGBoost | Time-ordered, no gap | 0.575 ± 0.052 | −0.007 |
+| XGBoost | `interpolate()` fills (uses the next reading) | 0.593 ± 0.059 | +0.010 |
+| XGBoost | Centred 7-day window (3 future days) | 0.667 ± 0.060 | +0.085 |
+
+**What this shows:**
+- **Shuffled folds are the worst leak**, especially for the flexible model: XGBoost scores 0.721 shuffled against 0.582 time-ordered (+0.139). Neighbouring days are near copies, and their labels share most of the same future, so a model trained on the days around a validation day has effectively seen its answer. The shuffled spread (± 0.036) also hides how much the real score moves between periods (± 0.053).
+- **A centred window is the second biggest** (+0.128 for logistic regression, 5 of 5 folds): three of its seven days are the label's own future. A jump like that after adding a feature is a red flag, not a win.
+- **`interpolate()`** gains less (+0.007 (5/5, p = 0.05) for logistic regression), because only about 100 days are filled. It is still entirely fake, and it would grow with more gaps.
+- **The gap** makes no visible difference here (time-ordered without it: 0.624, with it: 0.626): it removes only 7 training days per fold out of hundreds. With a 90-day horizon it would remove 90, and it would matter.
+- **The honest score is low and unstable** (fold 3 is at or below chance for both models: 0.46 and 0.50): pollution in one period does not look like the next. That is not a bug to fix. It is what the model would face after deployment, and it is why the time-ordered number is the one to report.
+- **The past-only window `pm25_past7`** doesn't help on these folds (logistic regression −0.002 (3/5, p = 0.91), XGBoost +0.014 (3/5, p = 0.43)), but it is honest, so it stays.
+
+**Tuned, nested CV, time-ordered outer and inner folds:** logistic regression 0.629 ± 0.114 (`C` = 0.14), XGBoost 0.598 ± 0.057. The flexible model loses to the simple one (−0.030 (2/5, p = 0.51)): with about 1,200 days and a shifting pattern, XGBoost fits each period's quirks. **The configured Beijing model is the tuned logistic regression, 0.629 ± 0.114.**
+
+**The course's checklist, and where the pipeline enforces it:**
+
+| Rule | In the pipeline |
+|---|---|
+| Time-ordered folds, never shuffled | `cv.method: time` → `DateSplit`; the tuning folds follow (`build_inner_cv`) |
+| A gap the length of the label's horizon, in days, not rows | `cv.gap_days` / `test_set.gap_days` (dates, so irregular rows work too) |
+| The test set is the future | `test_set.method: time`: the last 20% of the dates, after the gap |
+| Imputers, scalers, selectors and anomaly scores inside the Pipeline | unchanged since week 4: every learned step is refit on each fold's training rows |
+| Fills outside the Pipeline only look backwards | `make_beijing_daily.py` leaves the gaps to the imputer: no `interpolate`, no `bfill` |
+| Windows use only rows before the prediction | `pm25_past7` = `shift(1).rolling(7)`; no `center=True` |
+| A sudden jump after a new feature is a red flag | the centred window above: +0.13, all fake |
 
 ## Beyond COMPAS (week 9, option A: Adult income)
 

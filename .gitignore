@@ -13,3 +13,5 @@ wk09/adult_results.json
 models/
 predictions.csv
 wk10/imputer_results.json
+wk11/outlier_results.json
+wk12/time_results.json

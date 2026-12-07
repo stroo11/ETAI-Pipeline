@@ -24,8 +24,9 @@ import tempfile
 from datetime import datetime
 
 import joblib
+import numpy as np
 import yaml
-from sklearn.model_selection import StratifiedKFold, train_test_split
+from sklearn.model_selection import train_test_split
 
 from src.data import load_data
 from src.preprocessing import (
@@ -38,6 +39,7 @@ from src.preprocessing import (
 from src.model import build_pipeline
 from src.evaluate import (
     build_cv,
+    build_inner_cv,
     build_scorers,
     cross_validate_pipeline,
     cv_report,
@@ -84,6 +86,9 @@ def load_development_set(config: dict):
         X, y, extras,
         test_size=config["test_set"]["size"],
         random_state=config["test_set"]["random_state"],
+        # week 12: `method: time` makes the locked test set the last period, after a gap
+        date_column=config["test_set"].get("date_column") if config["test_set"].get("method") == "time" else None,
+        gap_days=config["test_set"].get("gap_days", 0),
     )
     return X_dev, y_dev, extras_dev
 
@@ -114,8 +119,12 @@ def _run(config: dict, cache_dir: str):
     selection_on = selection_cfg.get("enabled", False)
     selection_method = selection_cfg.get("method", "vote")
 
+    anomaly_cfg = config.get("anomaly") or {}
+    anomaly_method = anomaly_cfg.get("method", "none")
+    drop_share = anomaly_cfg.get("drop_training_share", 0)
+
     def make_pipeline(model_config):
-        return build_pipeline(prep_cfg, model_config, selection_cfg, memory=cache_dir)
+        return build_pipeline(prep_cfg, model_config, selection_cfg, memory=cache_dir, anomaly_config=anomaly_cfg)
 
     pipeline = make_pipeline(config["model"])
     summary = {"run": run_id}
@@ -145,7 +154,8 @@ def _run(config: dict, cache_dir: str):
     scorers = build_scorers(metrics)
     n_jobs = cv_cfg.get("n_jobs", 1)
     print(f"Model: {model_type}   |   selection metric: {selection_metric}   |   {cv_cfg['n_splits']}-fold CV   |   "
-          f"imputer: {prep_cfg.get('numeric_imputer', 'median')}")
+          f"imputer: {prep_cfg.get('numeric_imputer', 'median')}   |   anomaly: {anomaly_method}"
+          + (f" (dropping {drop_share:.0%} of training rows)" if drop_share else ""))
     print(f"Data:  {len(X_dev)} development rows (the locked test set is not used)")
 
     # week 7: the no-model floor (a dummy) on the same folds, so every run shows what the model adds
@@ -174,11 +184,15 @@ def _run(config: dict, cache_dir: str):
             raise ValueError(f"tuning.enabled is true but config.yaml -> tuning.search_spaces has no entry for "
                              f"'{model_type}'. Add one, or set tuning.enabled: false.")
         search_space = dict(search_spaces[model_type])
+        if drop_share:        # week 11: the model sits inside DropAnomalies, one level deeper
+            search_space = {name.replace("model__", "model__estimator__", 1): spec for name, spec in search_space.items()}
         if selection_on:      # tune how much to select together with the model, e.g. select__min_votes
             search_space.update((selection_cfg.get("search_space") or {}).get(selection_method) or {})
+        if anomaly_method != "none":     # week 11: e.g. anomaly__n_neighbors for LOF
+            search_space.update((anomaly_cfg.get("search_space") or {}).get(anomaly_method) or {})
         n_trials = tuning_config["n_trials"]
         tuning_seed = tuning_config["random_state"]
-        inner_cv = StratifiedKFold(n_splits=tuning_config["n_splits"], shuffle=True, random_state=tuning_seed)
+        inner_cv = build_inner_cv(config)          # week 12: time-ordered too when cv.method is time
 
         # 1. the honest estimate on the same outer folds; its out-of-fold probabilities feed the reports
         print(f"\nTuning ({n_trials} trials, nested CV) ... this takes a while", flush=True)
@@ -205,9 +219,15 @@ def _run(config: dict, cache_dir: str):
     for name in metrics:
         print(f"  {name:<18s} {final_scores[name].mean():.3f} ± {final_scores[name].std(ddof=1):.3f}")
     summary["oof_proba"] = oof_proba
-    report += "\n\n" + oof_classification_report(y_dev, oof_proba)
-    report += "\n" + fairness_report(y_dev, oof_proba, extras_dev, sensitive_attr=data_cfg["sensitive_attr"],
-                                     **fairness_settings(config))
+    # week 12: time-ordered folds never validate the first block, so the reports use the rows that have a prediction
+    has_oof = ~np.isnan(oof_proba)
+    if not has_oof.all():
+        report += (f"\n\nOut-of-fold predictions exist for {has_oof.sum()} of {len(has_oof)} development rows "
+                   "(time-ordered folds: the first block only ever trains).")
+    report += "\n\n" + oof_classification_report(y_dev[has_oof], oof_proba[has_oof])
+    if data_cfg.get("sensitive_attr"):          # week 12: a dataset may have no sensitive attribute to audit
+        report += "\n" + fairness_report(y_dev[has_oof], oof_proba[has_oof], extras_dev[has_oof],
+                                         sensitive_attr=data_cfg["sensitive_attr"], **fairness_settings(config))
 
     # evaluation scores the RECIPE; the model you'd actually use is the same recipe (tuned, if tuning ran) refit on all development rows
     final_model = pipeline.fit(X_dev, y_dev)
@@ -228,6 +248,8 @@ def _run(config: dict, cache_dir: str):
     # week 7: the scoreboard -- one row per run, comparable with every run on the same data and folds
     row = {"run": run_id, "data": data_cfg["path"], "model": model_type, "tuned": tuning_enabled,
            "encoder": prep_cfg["encoder"], "scaler": prep_cfg["scaler"], "imputer": prep_cfg.get("numeric_imputer", "median"),
+           "anomaly": anomaly_method + (f"+drop{drop_share:g}" if drop_share else ""),
+           "clip": str(prep_cfg.get("clip_quantiles") or ""),
            "features": "+".join(prep_cfg.get("engineered_features") or []) or "base",
            "feature_selection": selection_method if selection_on else "off",
            "params": str(config["model"].get("params")), "tuned_params": str(study.best_params) if study else "",
@@ -237,7 +259,7 @@ def _run(config: dict, cache_dir: str):
     runs = save_scores(config.get("output", {}).get("scoreboard", "results/runs.csv"), row)
     same = runs[(runs["data"] == row["data"]) & (runs["metric"] == selection_metric)]
     board = (same.sort_values("mean", ascending=False)
-             [["run", "model", "tuned", "imputer", "features", "feature_selection", "mean", "std", "untuned", "floor"]]
+             [["run", "model", "tuned", "imputer", "anomaly", "features", "feature_selection", "mean", "std", "untuned", "floor"]]
              .rename(columns={"mean": selection_metric})
              .to_string(index=False, float_format=lambda v: f"{v:.3f}"))
     print(f"\nScoreboard (runs on the same data and metric; best first)\n{board}")

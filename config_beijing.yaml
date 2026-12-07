@@ -1,0 +1,91 @@
+# Week 12 -- data with dates: Beijing PM2.5 (UCI), one row per day, 2010-2014 (built by wk12/make_beijing_daily.py).
+# Task: every day, predict whether ANY of the next 7 days will be unhealthy (daily mean PM2.5 > 150 ug/m3).
+# Run with:   python main.py config_beijing.yaml
+# The one rule for dates: at the moment of the prediction, could I have known this? Here that means time-ordered
+# folds (never shuffled), a 7-day gap (the label looks 7 days ahead), and a locked test set that is the FUTURE.
+
+data:
+  path: "data/beijing_daily.csv"
+  target: "unhealthy_next_7d"
+  sensitive_attr: null            # no person in the data: no fairness audit
+  # `date` stays in the data (the folds are built on it) but is not a feature: it isn't listed below.
+  drop_columns: ["id"]
+  id_column: "id"                 # the date as text: one row per day
+  audit_columns: []
+
+preprocessing:
+  cleaning:
+    placeholder_tokens: ["", "NA", "nan"]
+    domain_rules:
+      rain: {min: 0}
+      wind: {min: 0}
+  imputation:                     # days with < 18 hourly readings: a real gap, filled INSIDE the pipeline (training rows only)
+    pm25: {mechanism: MCAR, strategy: median, indicator: false}
+  numeric_features: ["pm25", "dewp", "temp", "pres", "wind", "rain", "pm25_past7", "month"]
+  categorical_features: ["wind_dir"]
+  encoder: "onehot"               # 4 wind directions
+  scaler: "standard"
+  numeric_imputer: "median"
+  imputer_settings: {n_neighbors: 5, max_iter: 10, n_estimators: 50}
+  log_features: []
+  clip_quantiles: null
+  engineered_features: []
+  random_state: 42
+
+# Locked test set: the LAST 20% of the dates, and the development days stop 7 days before it, so no development
+# label looks into the test period. Never used to fit, tune or choose anything.
+test_set:
+  method: "time"
+  date_column: "date"
+  size: 0.2
+  gap_days: 7
+  random_state: 42
+
+evaluation:
+  method: "cv"
+
+cv:
+  method: "time"                  # week 12: DateSplit -- train on the past, validate on the next block
+  date_column: "date"
+  n_splits: 5
+  gap_days: 7                     # = the label's horizon: training labels never look into the validation block
+  random_state: 42
+  metrics: ["accuracy", "balanced_accuracy", "precision", "recall", "f1", "fbeta_2", "roc_auc", "average_precision"]
+  selection_metric: "roc_auc"
+  n_jobs: -1
+
+model:
+  type: "logistic_regression"     # the notebook's model; the README compares it with tuned XGBoost
+  params:
+    max_iter: 2000
+
+tuning:
+  enabled: true
+  n_trials: 30
+  n_splits: 5                     # inner folds: time-ordered too, with the same gap (src/evaluate.py:build_inner_cv)
+  random_state: 42
+  search_spaces:
+    logistic_regression:
+      model__C: {type: float, low: 0.0001, high: 100, log: true}
+    xgboost:
+      model__n_estimators: {type: int, low: 50, high: 600, log: true}
+      model__learning_rate: {type: float, low: 0.01, high: 0.3, log: true}
+      model__max_depth: {type: int, low: 1, high: 8}
+      model__min_child_weight: {type: float, low: 1.0, high: 50.0, log: true}
+      model__subsample: {type: float, low: 0.5, high: 1.0}
+      model__colsample_bytree: {type: float, low: 0.5, high: 1.0}
+      model__reg_lambda: {type: float, low: 0.01, high: 10.0, log: true}
+      model__reg_alpha: {type: float, low: 0.001, high: 10.0, log: true}
+      model__gamma: {type: float, low: 0.0, high: 5.0}
+
+anomaly:
+  method: "none"
+  drop_training_share: 0.0
+
+feature_selection:
+  enabled: false
+
+output:
+  results_dir: "results/beijing"
+  scoreboard: "results/beijing/runs.csv"
+  model_path: "models/beijing_model.joblib"

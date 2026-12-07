@@ -20,11 +20,60 @@ from sklearn.model_selection import StratifiedKFold, cross_validate
 
 # ------------------------------------------------------------------ splitters
 
-def build_cv(cv_config: dict) -> StratifiedKFold:
-    """The splitter from config.yaml -> cv. Same random_state = same folds on every run, for every model, so comparisons are like-for-like."""
+class DateSplit:
+    """
+    Week 12: time-ordered folds built on a DATE column (the course's `date_splits`), usable anywhere scikit-learn
+    takes `cv=`. The dates are cut into n_splits + 1 consecutive blocks; fold i validates on block i + 1 and trains
+    only on rows dated before (block start - gap_days). Training is always in the past, never shuffled, and the gap
+    keeps out the training rows whose labels look into the validation period (a label that looks h days ahead needs
+    gap_days = h). It works on dates, not row positions, so rows needn't be sorted or one per day.
+    The first block is never validated, so out-of-fold predictions exist only for the later blocks.
+    """
+
+    def __init__(self, date_column: str, n_splits: int = 5, gap_days: int = 0):
+        self.date_column = date_column
+        self.n_splits = n_splits
+        self.gap_days = gap_days
+
+    def split(self, X, y=None, groups=None):
+        if self.date_column not in X.columns:
+            raise ValueError(f"cv.method is 'time' but the data has no '{self.date_column}' column")
+        dates = pd.to_datetime(X[self.date_column]).reset_index(drop=True)
+        blocks = np.array_split(np.sort(dates.unique()), self.n_splits + 1)
+        for block in blocks[1:]:
+            start, end = block[0], block[-1]
+            train = np.where(dates < start - pd.Timedelta(days=self.gap_days))[0]
+            val = np.where((dates >= start) & (dates <= end))[0]
+            yield train, val
+
+    def get_n_splits(self, X=None, y=None, groups=None):
+        return self.n_splits
+
+    def __repr__(self):
+        return f"DateSplit(date_column={self.date_column!r}, n_splits={self.n_splits}, gap_days={self.gap_days})"
+
+
+def build_cv(cv_config: dict):
+    """
+    The splitter from config.yaml -> cv. Same random_state = same folds on every run, for every model, so comparisons are like-for-like.
+    Week 12: `method: time` gives time-ordered folds on `date_column` with a `gap_days` gap (DateSplit) instead of shuffled stratified folds.
+    """
+    if cv_config.get("method", "stratified") == "time":
+        return DateSplit(cv_config["date_column"], cv_config["n_splits"], cv_config.get("gap_days", 0))
     shuffle = cv_config.get("shuffle", True)
     return StratifiedKFold(n_splits=cv_config["n_splits"], shuffle=shuffle,
                            random_state=cv_config.get("random_state") if shuffle else None)
+
+
+def build_inner_cv(config: dict):
+    """
+    The folds that score each tuning trial (config.yaml -> tuning). Week 12: when the outer folds are time-ordered,
+    the inner ones are too, with the same gap -- otherwise tuning would choose hyperparameters on shuffled days.
+    """
+    tuning, cv_config = config["tuning"], config["cv"]
+    if cv_config.get("method", "stratified") == "time":
+        return DateSplit(cv_config["date_column"], tuning["n_splits"], cv_config.get("gap_days", 0))
+    return StratifiedKFold(n_splits=tuning["n_splits"], shuffle=True, random_state=tuning["random_state"])
 
 
 def build_scorers(metrics: list) -> dict:
@@ -87,7 +136,7 @@ def cross_validate_pipeline(pipeline, X, y, cv, scorers: dict, selection_metric:
     for name in scorers:
         fold_scores[name] = scores[f"test_{name}"]
 
-    oof_proba = np.empty(len(X))
+    oof_proba = np.full(len(X), np.nan)        # week 12: rows no fold validates (time folds) stay NaN
     for model, val_idx in zip(scores["estimator"], scores["indices"]["test"]):
         oof_proba[val_idx] = model.predict_proba(X.iloc[val_idx])[:, 1]
     return fold_scores, oof_proba

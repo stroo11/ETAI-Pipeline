@@ -61,6 +61,7 @@ preprocessing:
     max_iter: 10                  # iterative, random_forest
     n_estimators: 50              # random_forest (trees per column)
   log_features: []                # week 4: numeric columns to log1p before imputing/scaling, e.g. ["priors_count"]
+  clip_quantiles: null            # week 11: e.g. [0.01, 0.99] caps each numeric column to quantiles learned on training rows
   # Week 6: engineered columns (src/preprocessing.py:add_engineered_features), added to the numeric block.
   # Fixed formulas, nothing learned -> computed before the split. Options:
   # priors_per_adult_year | has_juvenile_record | young_x_priors | priors_bin
@@ -166,6 +167,16 @@ tuning:
       model__reg_lambda: {type: float, low: 0.01, high: 10.0, log: true}
       model__reg_alpha: {type: float, low: 0.001, high: 10.0, log: true}
       model__gamma: {type: float, low: 0.0, high: 5.0}
+
+# Week 11: how unusual each person is (src/preprocessing.py:AnomalyScore), fitted on each fold's training rows.
+anomaly:
+  method: "none"                  # none | isolation_forest | lof -- appends an `anomaly_score` column after "prep"
+  n_neighbors: 20                 # lof: larger than the largest group of identical rows (COMPAS: 14)
+  random_state: 42                # isolation_forest
+  drop_training_share: 0.0        # e.g. 0.05: leave the 5% most anomalous TRAINING rows out of the model's fit only
+  search_space:                   # added to the model's search space when tuning is on
+    lof:
+      anomaly__n_neighbors: {type: int, low: 20, high: 100, log: true}
 
 # Weeks 7-8: learned feature selection as a Pipeline step between "prep" and "model" (src/selection.py).
 # On since week 8: the 2 features it keeps score the same as all 10 (see README), and a smaller model is easier to explain.

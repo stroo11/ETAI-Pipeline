@@ -46,6 +46,10 @@ def save_run(results_dir: str, run: str, config: dict, report_text: str) -> str:
                        f"search_space={(tuning.get('search_spaces') or {}).get(config['model']['type'])}\n")
     else:
         tuning_line = "Tuning: off\n"
+    anomaly = config.get("anomaly") or {}
+    anomaly_line = (f"Anomaly: {anomaly.get('method', 'none')}  n_neighbors={anomaly.get('n_neighbors', 20)}  "
+                    f"drop_training_share={anomaly.get('drop_training_share', 0)}  "
+                    f"clip_quantiles={prep.get('clip_quantiles')}\n")
     selection = config.get("feature_selection") or {}
     if selection.get("enabled", False):
         settings = {key: value for key, value in selection.items() if key not in {"enabled", "search_space"}}
@@ -59,7 +63,7 @@ def save_run(results_dir: str, run: str, config: dict, report_text: str) -> str:
         f"Preprocessing: encoder={prep['encoder']}  scaler={prep['scaler']}  "
         f"numeric_imputer={prep.get('numeric_imputer', 'median')} {prep.get('imputer_settings') or {}}  log_features={prep.get('log_features') or []}  "
         f"engineered_features={prep.get('engineered_features') or []}\n"
-        + selection_line +
+        + anomaly_line + selection_line +
         f"Evaluation: {method}  (development set only)\n"
         + tuning_line +
         f"Locked test set: size={config['test_set']['size']}  "

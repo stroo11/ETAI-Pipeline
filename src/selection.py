@@ -57,6 +57,8 @@ def kept_features(fitted_pipeline) -> list:
     """Names of the columns that reach the model of a fitted Pipeline (all of them when there is no "select" step)."""
     steps = fitted_pipeline.named_steps
     names = steps["prep"].get_feature_names_out()
+    if "anomaly" in steps:                                   # week 11: one more column, anomaly_score
+        names = steps["anomaly"].get_feature_names_out(names)
     if "select" in steps:
         names = names[steps["select"].get_support()]
     return [name.split("__", 1)[-1] for name in names]
